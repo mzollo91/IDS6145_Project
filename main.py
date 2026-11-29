@@ -1626,6 +1626,9 @@ def arrival_generator(env, base, sampled, resources, inter_arrival_times, batch,
 def run_simpy_model(seeds, resource_capacities, scenarios, base, sampled, outage_mode="off", sim_length=SIMULATION_LENGTH):
 
     across_replication_results = dict(logs=[], outcomes=[], outage_log=[], inspector_log=[])
+    
+    w = df["Probability Weight"] * np.where(df["Vessel Type"] == "Evaporator", base["evap_share"], 1 - base["evap_share"])
+    w_numpy = w.to_numpy()
 
     for rep, s in enumerate(seeds):
         
@@ -2119,7 +2122,22 @@ def process_data(across_replication_results, resource_capacities, export_csv=Fal
     log_summary_kpi = temp_log_summary[["scenario", "resource", "queue_wait_mean", "utilization_mean", "queue_wait_ci_half", "utilization_ci_half", "stable"]]
     outcomes_summary_kpi = temp_outcomes_summary[["scenario", "inspect_hours_mean", "rework_hours_mean", "flush_hours_mean", "deferral_rate_mean",
                                             "inspect_hours_ci_half", "rework_hours_ci_half", "flush_hours_ci_half", "deferral_rate_ci_half"]]
-    paired_diff_kpi = diff_summary
+    
+    melted = diff_summary.filter(regex="_(mean|ci_half)$").melt(
+    var_name="raw_col", 
+    value_name="value"
+    )
+
+    melted[["scenario", "reduction"]] = melted["raw_col"].str.extract(r"^(.*)_(mean|ci_half)$")
+    melted["reduction"] = "reduction_" + melted["reduction"]
+
+    paired_diff_kpi = (
+    melted.pivot(index='scenario', columns='reduction', values='value')
+    .reset_index()
+    .rename_axis(None, axis=1) # Clean up the column index name
+    )
+
+    paired_diff_kpi["reduction_mean"] = paired_diff_kpi["reduction_mean"] * -1
     
     kpi_summary = pd.concat([log_summary_kpi, outcomes_summary_kpi, paired_diff_kpi], ignore_index=True)
 
@@ -2400,7 +2418,7 @@ def run_experiment(configs, base, sampled, seeds):
         outage_mode = cfg.get("outage_mode", "off")
         caps = {**resource_capacities, **cfg.get("capacities", {})}
         res = run_simpy_model(seeds=seeds, resource_capacities=caps, scenarios=cfg["scenarios"], base={**base, **cfg.get("base", {})},
-                              sampled=sampled, outage_mode=outage_mode)
+                              sampled={**sampled, **cfg.get("sampled", {})}, outage_mode=outage_mode)
         rows.append(process_data(res, caps).assign(experiment=cfg["name"], **cfg.get("meta", {})))
     return pd.concat(rows)
 
@@ -2409,17 +2427,17 @@ def run_experiment(configs, base, sampled, seeds):
 # For Station 2 at 0.25 and 0.5, add a Station 2 capacity of 10.
 
 late = {f"Late {round(f*100)}%": scale_fractions({1: 0, 2: 0, 34: 1}, f) for f in (0.1, 0.25, 0.5)}
-s2 = {f"Station 2 {round(f*100)}%": scale_fractions({1: 0, 2: 1, 34: 0}, f) for f in (0.5, 1.0)}
+s2 = {f"Station 2 {round(f*100)}%": scale_fractions({1: 0, 2: 1, 34: 0}, f) for f in (0.05, 0.1)}
 combo = {"S2 10% + Late 25%": {1: 0, 2: 0.1, 34: 0.25}}
 e1a = dict(name="E1a", scenarios={**frac_scenarios, **late, **s2, **combo})
-e1b = dict(name="E1b", capacities={"s2": 10},
+e1b = dict(name="E1b", capacities={"s2": 10}, meta=dict(placement="S2 (cap 10)"),
            scenarios={"None": frac_scenarios["None"],
-                      **{f"Station 2 {round(f*100)}%": scale_fractions({1:0, 2: 1.0, 34: 0}, f) for f in (0.25, 0.5)}})
+                      **{f"Station 2 {round(f*100)}%": scale_fractions({1: 0, 2: 1.0, 34: 0}, f) for f in (0.25, 0.5)}})
 
 # Experiment 2 Configuration
 # Inspector pairs {2, 4, 6, 8} × rigs {2, 4, 6, 8} for Late at 0.25 and 0.5.
 
-e2 = [dict(name="E2", capacites={"inspectors": p, "flush_rigs": r}, meta=dict(pairs=p, rigs=r),
+e2 = [dict(name="E2", capacities={"inspectors": p, "flush_rigs": r}, meta=dict(pairs=p, rigs=r),
            scenarios={"None": frac_scenarios["None"], "Late 25%": {1: 0, 2: 0, 34: 0.25},
                       "Late 50%": {1: 0, 2: 0, 34: 0.5}})
                       for p, r in product((2, 4, 6, 8), (2, 4, 6, 8))]
@@ -2427,35 +2445,45 @@ e2 = [dict(name="E2", capacites={"inspectors": p, "flush_rigs": r}, meta=dict(pa
 # Experiment 3 Configuration
 # The arrival rate at its min, mode, and max, plus the evaporator share at its min and max, on None and Late at 0.25.
 
-arrival_lo_hi_mo = islice(PARAMS["vessel_arrival_rate"].values(),3)
-share_lo_hi_mo = islice(PARAMS["evap_share"].values(),3)
+p = PARAMS["vessel_arrival_rate"]
+arrival_lo_mo_hi = [p["min"], p["mode"], p["max"]]
+p = PARAMS["evap_share"]
+share_lo_mo_hi = [p["min"], p["mode"], p["max"]]
 e3 = [dict(name="E3", meta=dict(arrival_rate=a, evap_share=s),
            scenarios={"None": frac_scenarios["None"], "Late 25%": {1: 0, 2: 0, 34: 0.25}},
            base={"vessel_arrival_rate": a, "evap_share": s})
-                      for a, s in product(arrival_lo_hi_mo, share_lo_hi_mo)]
+                      for a, s in product(arrival_lo_mo_hi, share_lo_mo_hi)]
 
 # Experiment 4 Configuration
 # The forced outage on and off, on the same scenarios.
 
 e4 = [dict(name="E4", meta=dict(outage_mode=om),
-           scenarios={"None": frac_scenarios["None"], "All": frac_scenarios["All"]}, outage_mode=om)
-           for om in ("off", "on", "forced")]            
+           scenarios={"None": frac_scenarios["None"], "Late 25%": {1: 0, 2: 0, 34: 0.25}}, outage_mode=om,
+           base={"s1_breakdown_rate": 0.0025}) for om in ("off", "rate")]            
 
 # Experiment 5 Configuration
 # Sweep of all parameters, one at a time. Swept parameters are done at their min, mode, and max.
 # Sampled parameters are done at +/- 10%, 25%, and 50% of the mode, bounded by the min/max of the distribution.
 
-e5 = []
+e5 = [dict(name="E5", meta=dict(param="anchor", prop="anchor", role="anchor"),
+           scenarios={"None": frac_scenarios["None"], "Late 25%": {1: 0, 2: 0, 34: 0.25}},
+           capacities={"s2": 8, "inspectors": 6, "flush_rigs": 4})]
+
 pos_perc = [0.1, 0.25, 0.5]
 neg_perc = [-x for x in pos_perc]
 sampled_test_perc = pos_perc + neg_perc
 
 for param, properties in PARAMS.items():
 
+    # Covered in experiment 3.
+    if param == "vessel_arrival_rate" or param == "evap_share":
+        continue
+
     if properties["role"] == "swept":
 
-        for prop, val in islice(properties.items(), 3):
-                e5.append(dict(name="E5", meta=dict(param=param, prop=prop, role=properties["role"], warning=None),
+        for prop, val in islice(properties.items(), 2):             # Skipping the mode as this is covered in the anchor.
+                
+                e5.append(dict(name="E5", meta=dict(param=param, prop=prop, role=properties["role"]),
                             scenarios={"None": frac_scenarios["None"], "Late 25%": {1: 0, 2: 0, 34: 0.25}},
                             capacities={"s2": 8, "inspectors": 6, "flush_rigs": 4}, base={param: val})) 
                     
@@ -2463,12 +2491,11 @@ for param, properties in PARAMS.items():
         
         for perc in sampled_test_perc:
 
-            val = properties["min"] if properties["mode"] * perc <= properties["min"] else properties["max"] if properties["mode"] * perc >= properties["max"] else properties["mode"]
-            warning = "MIN-BOUNDED" if properties["mode"] * perc <= properties["min"] else "MAX-BOUNDED" if properties["mode"] * perc >= properties["max"] else None
+            spec = {**properties, **{k: properties[k] * (1 + perc) for k in ("min", "mode", "max")}}
 
-            e5.append(dict(name="E5", meta=dict(param=param, prop=f"{perc*100}%", role=properties["role"], warning=warning),
+            e5.append(dict(name="E5", meta=dict(param=param, prop=f"{perc*100}%", role=properties["role"]),
                            scenarios={"None": frac_scenarios["None"], "Late 25%": {1: 0, 2: 0, 34: 0.25}},
-                           capacities={"s2": 8, "inspectors": 6, "flush_rigs": 4}, sampled={param: val})) 
+                           capacities={"s2": 8, "inspectors": 6, "flush_rigs": 4}, sampled={param: spec})) 
     else:
         continue
 
