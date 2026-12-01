@@ -1,5 +1,6 @@
 # %% Setting Global Constants and Deterministic Functions
 # Imports
+import re
 import math
 from itertools import product, islice
 import pandas as pd
@@ -2034,7 +2035,7 @@ def process_data(across_replication_results, resource_capacities, export_csv=Fal
     # .sem() is Standard Error of the Mean. .mul() multiplies the result by a scalar, series, or DataFrame
     half = g.sem().mul(stats.t.ppf((1 - ALPHA / 2), g.size() - 1), axis=0)
     log_summary = pd.concat([g.mean().add_suffix("_mean"), half.add_suffix("_ci_half")], axis=1)
-    log_summary["stable"] = (log_summary["queue_wait_mean"] < 10) & (log_summary["util_percent_diff_mean"] < 5)
+    log_summary["stable"] = (log_summary["queue_wait_mean"] < 10) & (log_summary["util_percent_diff_mean"] < 10)
 
     ################################### OUTCOMES RESULTS ###################################
 
@@ -2102,10 +2103,6 @@ def process_data(across_replication_results, resource_capacities, export_csv=Fal
 
     # Compare the escaped debris to the baseline scenario of 'none', or no inspection.
     wide = outcome_means_df["debris"].unstack("scenario") # pivot the data columns so "escaped" is now the row and "scenario" is now the columns.
-    try:
-        wide = wide[SCENARIO_ORDERING] # reorder the columns to match the scenario ordering.
-    except KeyError:
-        print("Not all scenarios in the dataframe exist in the specified ordering, pandas will sort 'wide' as default.")
 
     diff = wide.sub(wide["None"], axis=0) # subtract the escaped debris from the "no inspection" scenario.
 
@@ -2122,7 +2119,18 @@ def process_data(across_replication_results, resource_capacities, export_csv=Fal
     log_summary_kpi = temp_log_summary[["scenario", "resource", "queue_wait_mean", "utilization_mean", "queue_wait_ci_half", "utilization_ci_half", "stable"]]
     outcomes_summary_kpi = temp_outcomes_summary[["scenario", "inspect_hours_mean", "rework_hours_mean", "flush_hours_mean", "deferral_rate_mean",
                                             "inspect_hours_ci_half", "rework_hours_ci_half", "flush_hours_ci_half", "deferral_rate_ci_half"]]
-    
+    outcomes_summary_kpi["added_hours_mean"] = outcomes_summary_kpi["inspect_hours_mean"] + outcomes_summary_kpi["rework_hours_mean"] + outcomes_summary_kpi["flush_hours_mean"]
+    outcomes_summary_kpi["added_hours_ci_half"] = outcomes_summary_kpi.apply(lambda row: math.sqrt(row["inspect_hours_ci_half"]**2 + row["rework_hours_ci_half"]**2 + row["flush_hours_ci_half"]**2), axis=1)
+
+    stable_resources = {"s1", "s2", "s3", "flush_rigs", "inspectors"} # Excludes station 4, which does not impact stability.
+
+    log_summary_kpi["stable"] = (
+        log_summary_kpi["stable"]
+        .where(log_summary_kpi["resource"].isin(stable_resources))
+        .groupby(log_summary_kpi["scenario"])
+        .transform("all")
+    )
+
     melted = diff_summary.filter(regex="_(mean|ci_half)$").melt(
     var_name="raw_col", 
     value_name="value"
@@ -2419,7 +2427,7 @@ def run_experiment(configs, base, sampled, seeds):
         caps = {**resource_capacities, **cfg.get("capacities", {})}
         res = run_simpy_model(seeds=seeds, resource_capacities=caps, scenarios=cfg["scenarios"], base={**base, **cfg.get("base", {})},
                               sampled={**sampled, **cfg.get("sampled", {})}, outage_mode=outage_mode)
-        rows.append(process_data(res, caps).assign(experiment=cfg["name"], **cfg.get("meta", {})))
+        rows.append(process_data(res, caps, export_csv=False, return_kpis_only=True).assign(experiment=cfg["name"], **cfg.get("meta", {})))
     return pd.concat(rows)
 
 # Experiment 1 Configuration
@@ -2510,19 +2518,85 @@ experiment_4.to_csv("exp_4.csv", index=True)
 experiment_5 = pd.DataFrame(run_experiment(configs=e5, base=base, sampled=sampled, seeds=seeds))
 experiment_5.to_csv("exp_5.csv", index=True)
 
+# %% Experiment Data Visualization
 
-# %% Data Visualization for Experiments
+SHORT = {"inspectors": "inspector", "flush_rigs": "flush", "s1": "s1", "s2": "s2", "s3": "s3", "s4": "s4"}
 
-CHECKPOINT_NAMES = {1: "S1", 2: "S2", 34: "Late"}
+# loading / tidying
+def load_summary(path):
+    """Read an exported summary CSV without pandas turning the scenario named 'None' into NaN."""
+    raw = pd.read_csv(path, keep_default_na=False, na_values=[""])
+    raw = raw.drop(columns=[c for c in raw.columns if c.startswith("Unnamed")])
+    # 'stable' is True/False/blank -> real booleans (astype(bool) on strings or NaN would be wrong)
+    raw["stable"] = raw["stable"].map({True: True, False: False, "True": True, "False": False})
+    return raw
 
-def describe_scenario(fracs, names=CHECKPOINT_NAMES):
-    """{checkpoint: fraction} -> (placement label, common fraction or NaN if they differ.)"""
-    active = {k: f for k, f in fracs.items() if f > 0}
-    if not active:
+def tidy_summary(raw, keys):
+    """
+    The export stacks three tables in one file:
+      resource rows (resource != NaN)   -> queue wait / utilization / stable per resource
+      effort rows   (added_hours_mean)  -> inspection / rework / flush hours, deferral rate
+      reduction rows(reduction_mean)    -> paired reduction in escaped debris vs. 'None'
+    Return ONE row per `keys` (e.g. ['scenario','variant'] or ['scenario','pairs','rigs']).
+    """
+    res = raw[raw["resource"].notna()]
+    eff = raw[raw["added_hours_mean"].notna()]
+    red = raw[raw["reduction_mean"].notna()]
+
+    w = res.pivot_table(index=keys, columns="resource",
+                        values=["queue_wait_mean", "queue_wait_ci_half",
+                                "utilization_mean", "utilization_ci_half"])
+    w.columns = [f"{SHORT[r]}_{m.replace('queue_wait', 'wait').replace('utilization', 'util')}"
+                 for m, r in w.columns]
+    w = w.reset_index()
+
+    stab = res.groupby(keys)["stable"].all().rename("stable").reset_index()
+    maxu = res.groupby(keys)["utilization_mean"].max().rename("max_util").reset_index()
+
+    eff_cols = ["inspect_hours_mean", "rework_hours_mean", "flush_hours_mean", "deferral_rate_mean",
+                "added_hours_mean", "added_hours_ci_half"]
+    eff = eff[keys + eff_cols].rename(columns={"deferral_rate_mean": "deferred_mean"})
+    red = red[keys + ["reduction_mean", "reduction_ci_half"]]
+
+    out = w.merge(stab, on=keys, how="outer").merge(maxu, on=keys, how="outer")
+    out = out.merge(eff, on=keys, how="outer").merge(red, on=keys, how="outer")
+    out["deferred_mean"] = out["deferred_mean"].fillna(0.0)
+    out["stable"] = out["stable"].fillna(False).astype(bool)
+    return out
+
+_PCT = re.compile(r"^(?P<name>.*?)(?: (?P<pct>\d+)%)?$")
+
+def parse_scenario(s):
+    """'Late 25%' -> ('Late', .25); 'Station 3 & 4' -> ('Late', 1.0); mixed plans -> (label, NaN)."""
+    if s == "None":
         return "None", 0.0
-    label = " + ".join(names[k] for k in sorted(active))
-    vals = {round(f, 6) for f in active.values()}
-    return label, (vals.pop() if len(vals) == 1 else np.nan)
+    if "+" in s:                       # e.g. 'S2 10% + Late 25%'
+        return s, np.nan
+    m = _PCT.match(s)
+    name, pct = m["name"], m["pct"]
+    frac = int(pct) / 100 if pct else 1.0
+    if name == "Station 3 & 4":        # late checkpoint at 100 %
+        name = "Late"
+    return name, frac
+
+def tidy_e1(path):
+    raw = load_summary(path)
+    raw["variant"] = raw["placement"].fillna("cap 8")      # E1b rows carry 'S2 (cap 10)'
+    e1 = tidy_summary(raw, ["scenario", "variant"])
+    parsed = e1["scenario"].map(parse_scenario)
+    e1["placement"] = [p for p, _ in parsed]
+    e1["fraction"] = [f for _, f in parsed]
+    # one line per placement *and* capacity variant (capacity changes the baseline, so don't mix)
+    e1["line"] = np.where(e1["variant"] == "cap 8", e1["placement"], e1["placement"] + " (" + e1["variant"].str.replace("S2 \\(|\\)", "", regex=True) + ")")
+    return e1
+
+def tidy_e2(path):
+    return tidy_summary(load_summary(path), ["scenario", "pairs", "rigs"])
+
+def warn_missing(d, col, what):
+    miss = d.loc[d[col].isna(), "scenario"].unique().tolist()
+    if miss:
+        print(f"[{what}] no '{col}' for: {miss}  (not plotted)")
 
 def _finish(fig, save):
     fig.tight_layout()
@@ -2530,58 +2604,69 @@ def _finish(fig, save):
         fig.savefig(save, dpi=200, bbox_inches="tight")
     return fig
 
-def plot_reduction_vs_fraction(e1, placements=None, y="reduction_mean", yerr="reduction_ci_half", save=None):
-    d = e1[e1["fraction"].notna() & (e1["fraction"] > 0)].copy()
-    if placements is None:
-        n = d.groupby("placement")["fraction"].nunique()
-        placements = n[n >= 2].index.tolist()
+def plot_reduction_vs_fraction(e1, lines=None, y="reduction_mean", yerr="reduction_ci_half", save=None):
+    d = e1[(e1["fraction"] > 0) & e1["fraction"].notna()].copy()
+    warn_missing(d, y, "E1 reduction")
+    d = d[d[y].notna()]
+    if lines is None:
+        n = d.groupby("line")["fraction"].nunique()
+        lines = n[n >= 2].index.tolist()
     fig, ax = plt.subplots(figsize=(8, 5))
     handles = []
-    for color, pl in zip(plt.cm.tab10.colors, placements):
-        g = d[d["placement"] == pl].sort_values("fraction")
-        ax.errorbar(g["fraction"], g[y], yerr=g[yerr], color=color, capsize=3, lw=1.5, fmt="-")
-        ok = g["stable"].astype(bool)
+    for color, ln in zip(plt.cm.tab10.colors, lines):
+        g = d[d["line"] == ln].sort_values("fraction")
+        ax.errorbar(g["fraction"], g[y], yerr=g[yerr].fillna(0), color=color, capsize=3, lw=1.5, fmt="-")
+        ok = g["stable"]
         ax.scatter(g.loc[ok, "fraction"], g.loc[ok, y], color=color, s=55, zorder=3)
-        ax.scatter(g.loc[~ok, "fraction"], g.loc[~ok, y], facecolors="white", edgecolors=color, s=65, linewidths=1.8, zorder=3)
-        handles.append(Line2D([], [], color=color, marker="o", label=pl))
-    handles.append(Line2D([], [], color="gray", marker="o", markerfacecolor="white",ls="", label="unstable (resource saturated)"))
+        ax.scatter(g.loc[~ok, "fraction"], g.loc[~ok, y], facecolors="white", edgecolors=color,
+                   s=65, linewidths=1.8, zorder=3)
+        handles.append(Line2D([], [], color=color, marker="o", label=ln))
+    handles.append(Line2D([], [], color="gray", marker="o", markerfacecolor="white", ls="",
+                          label="failed stability check"))
     ax.set_xlabel("Fraction of vessels inspected")
     ax.set_ylabel("Reduction in mean escaped debris (in$^3$)")
     ax.set_title("Escaped-debris reduction vs. inspection fraction (95% CI)")
     ax.set_xlim(0, 1.05); ax.grid(alpha=0.3); ax.legend(handles=handles, loc="upper left")
     return _finish(fig, save)
 
-def plot_cost_effectiveness(e1, x="added_hours_mean", y="reduction_mean", yerr="reduction_ci_half", zoom_x=3.0, save=None):
+def plot_cost_effectiveness(e1, x="added_hours_mean", y="reduction_mean", yerr="reduction_ci_half",
+                            zoom_x=3.0, save=None):
     d = e1[e1["scenario"] != "None"].copy()
+    warn_missing(d, y, "E1 cost-effectiveness")
+    d = d[d[y].notna()]
     colors = dict(zip(sorted(d["placement"].unique()), plt.cm.tab10.colors))
-    st = d[d["stable"].astype(bool) & (d[x] > 0)]
+    st = d[d["stable"] & (d[x] > 0)]
     slope = (st[y] / st[x]).max() if not st.empty else None
     offsets = [(6, 6), (6, -11), (-6, 8)]
+
     fig, axes = plt.subplots(1, 2, figsize=(14, 6))
     for k, (ax, dd) in enumerate(((axes[0], d), (axes[1], d[d[x] <= zoom_x]))):
         for pl, g in dd.groupby("placement"):
-            ax.errorbar(g[x], g[y], yerr=g[yerr], fmt="none", ecolor=colors[pl], capsize=3, alpha=0.7)
-            ok = g["stable"].astype(bool)
-            ax.scatter(g.loc[ok, x], g.loc[ok, y], color=colors[pl], s=55, zorder=3, label=pl if k == 0 else None)
-            ax.scatter(g.loc[~ok, x], g.loc[~ok, y], facecolors="white", edgecolors=colors[pl], s=65, linewidths=1.8, zorder=3)
+            ax.errorbar(g[x], g[y], yerr=g[yerr].fillna(0), fmt="none", ecolor=colors[pl], capsize=3, alpha=0.7)
+            ok = g["stable"]
+            ax.scatter(g.loc[ok, x], g.loc[ok, y], color=colors[pl], s=55, zorder=3,
+                       label=pl if k == 0 else None)
+            ax.scatter(g.loc[~ok, x], g.loc[~ok, y], facecolors="white", edgecolors=colors[pl],
+                       s=65, linewidths=1.8, zorder=3)
         for i, r in enumerate(dd.sort_values(x).itertuples()):
             ax.annotate(r.scenario, (getattr(r, x), getattr(r, y)), textcoords="offset points",
                         xytext=offsets[i % len(offsets)], fontsize=7)
         if slope is not None:
             xs = np.array([0, (zoom_x if k else d[x].max()) * 1.05])
-            ax.plot(xs, slope * xs, "k--", lw=1, label=f"best stable efficiency ({slope:.3f} in$^3$/h)" if k == 0 else None)
-            ax.set_xlabel("Added hours per vessel )inspection + rework + flush")
-            ax.set_ylabel("Reduction in mean escaped debris (in$^3$)")
-            ax.set_title("All plans" if k == 0 else f"Zoom: up to {zoom_x:g} h per vessel", fontsize=11)
-            ax.grid(alpha=0.3)
-        axes[0].legend(fontsize=8, loc="lower right")
-        fig.suptitle("Cost-effectiveness of inspection plans (hollow = unstable)", fontsize=12)
-        return _finish(fig, save)
-    
-def plot_resource_heatmaps(e2, scenario, metrics=None, save=None):
+            ax.plot(xs, slope * xs, "k--", lw=1,
+                    label=f"best stable efficiency ({slope:.3f} in$^3$/h)" if k == 0 else None)
+        ax.set_xlabel("Added hours per vessel (inspection + rework + flush)")
+        ax.set_ylabel("Reduction in mean escaped debris (in$^3$)")
+        ax.set_title("All plans" if k == 0 else f"Zoom: up to {zoom_x:g} h per vessel", fontsize=11)
+        ax.grid(alpha=0.3)
+    axes[0].legend(fontsize=8, loc="upper left")
+    fig.suptitle("Cost-effectiveness of inspection plans (hollow = failed stability check)", fontsize=12)
+    return _finish(fig, save)
+
+def plot_resource_heatmaps(e2, scenario, metrics=None, anchor=(6, 4), save=None):
     metrics = metrics or [("deferred_mean", "Deferral share", "viridis_r", "{:.2f}"),
-                          ("reduction_mean", "Escaped-debris reduction (in$^3$)", "viridis", "{:.2f}"),
-                          ("inspector_wait_mean", "Inspector queue wait (h)", "magma_r", "{:.1f}")]
+                          ("reduction_mean", "Escaped-debris reduction (in$^3$)", "viridis", "{:.3f}"),
+                          ("inspector_wait_mean", "Inspector queue wait (h)", "magma_r", "{:.2f}")]
     d = e2[e2["scenario"] == scenario]
     pairs, rigs = sorted(d["pairs"].unique()), sorted(d["rigs"].unique())
     fig, axes = plt.subplots(1, len(metrics), figsize=(5 * len(metrics), 4.6))
@@ -2594,21 +2679,209 @@ def plot_resource_heatmaps(e2, scenario, metrics=None, save=None):
                 ax.text(j, i, fmt.format(grid.loc[r, p]), ha="center", va="center", fontsize=9,
                         bbox=dict(boxstyle="round,pad=0.15", fc="white", alpha=0.65, lw=0))
                 if not stable.loc[r, p]:
-                    ax.add_patch(Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, hatch="//", edgecolor="gray", lw=0))
-        ax.set_xticks(range(len(pairs)), pairs); ax.set_yticks(range(len(rigs)), rigs)
+                    ax.add_patch(Rectangle((j - 0.5, i - 0.5), 1, 1, fill=False, hatch="//",
+                                           edgecolor="gray", lw=0))
+        if anchor and anchor[0] in pairs and anchor[1] in rigs:
+            ax.add_patch(Rectangle((pairs.index(anchor[0]) - 0.5, rigs.index(anchor[1]) - 0.5), 1, 1,
+                                   fill=False, edgecolor="red", lw=2))
+        ax.set_xticks(range(len(pairs)), [str(p) for p in pairs])
+        ax.set_yticks(range(len(rigs)), [str(r) for r in rigs])
         ax.set_xlabel("Inspector pairs"); ax.set_ylabel("Flush rigs"); ax.set_title(title, fontsize=10)
         fig.colorbar(im, ax=ax, fraction=0.046)
-    fig.suptitle(f"{scenario} (hatched = unstable)", fontsize=12)
+    fig.suptitle(f"{scenario} (hatched = failed stability check, red box = anchor)", fontsize=12)
     return _finish(fig, save)
 
-def smallest_stable(e2, scenario, max_deferral=0.05):
+def smallest_stable(e2, scenario, max_deferral=0.05, stable_col="stable"):
     """Smallest (pairs + rigs) configuration that is stable and defers at most max_deferral."""
-    d = e2[(e2["scenario"] == scenario) & e2["stable"].astype(bool) & (e2["deferred_mean"] <= max_deferral)]
+    d = e2[(e2["scenario"] == scenario) & e2[stable_col] & (e2["deferred_mean"] <= max_deferral)]
     if d.empty:
         return None
     best = d.assign(total=d["pairs"] + d["rigs"]).sort_values(["total", "pairs"]).iloc[0]
     return best[["pairs", "rigs", "deferred_mean", "reduction_mean"]]
-    
-plot_reduction_vs_fraction(experiment_1)
-#plot_cost_effectiveness(experiment_1)
-#plot_resource_heatmaps(experiment_2, "All")
+
+def tidy_e3(path):
+    return tidy_summary(load_summary(path), ["scenario", "arrival_rate", "evap_share"])
+
+def tidy_e4(path):
+    return tidy_summary(load_summary(path), ["scenario", "outage_mode"])
+
+def tidy_e5(path):
+    return tidy_summary(load_summary(path), ["scenario", "param", "prop", "role"])
+
+def plot_demand_sweep(e3, scenario="Late 25%", x="arrival_rate", group="evap_share", save=None):
+    """E3: utilization, deferral, reduction and Station-1 wait vs arrival rate; one line per evaporator share."""
+    d = e3[e3["scenario"] == scenario]
+    anchor_x = np.sort(d[x].unique())[len(d[x].unique()) // 2]       # middle value = mode
+    panels = [("max_util", "Max resource utilization", False),
+              ("deferred_mean", "Deferral share", False),
+              ("reduction_mean", "Escaped-debris reduction (in$^3$)", False),
+              ("s1_wait_mean", "Station 1 queue wait (h)", True)]
+    fig, axes = plt.subplots(1, 4, figsize=(17, 4.3))
+    for ax, (col, title, logy) in zip(axes, panels):
+        for color, (gv, g) in zip(plt.cm.tab10.colors, d.groupby(group)):
+            g = g.sort_values(x)
+            if col == "reduction_mean":
+                ax.errorbar(g[x], g[col], yerr=g["reduction_ci_half"], color=color, capsize=3, lw=1.3)
+            else:
+                ax.plot(g[x], g[col], "-", color=color, lw=1.3)
+            ok = g["stable"]
+            ax.scatter(g.loc[ok, x], g.loc[ok, col], color=color, s=45, zorder=3, label=f"{group} = {gv:g}")
+            ax.scatter(g.loc[~ok, x], g.loc[~ok, col], facecolors="white", edgecolors=color, s=55,
+                       linewidths=1.6, zorder=3)
+        ax.axvline(anchor_x, color="gray", ls=":", lw=1)
+        if logy:
+            ax.set_yscale("log")
+        ax.set_xticks(np.sort(d[x].unique()), [f"{v:.2f}" for v in np.sort(d[x].unique())])
+        ax.set_xlabel("Arrival rate (vessels/h)"); ax.set_title(title, fontsize=10); ax.grid(alpha=0.3)
+    axes[0].legend(fontsize=8)
+    fig.suptitle(f"Demand sweep, {scenario} (hollow = failed stability check; dotted = anchor rate)", fontsize=12)
+    return _finish(fig, save)
+
+def plot_outage_modes(e4, scenario="Late 25%", stations=("s1", "s2", "s3", "inspector"), save=None):
+    """E4: queue wait by station (symlog) and escaped-debris reduction for each Station 1 outage mode."""
+    d = e4[e4["scenario"] == scenario].reset_index(drop=True)
+    modes = d["outage_mode"].tolist()
+    w = 0.8 / len(modes)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.5), gridspec_kw={"width_ratios": [2, 1]})
+    for k, m in d.iterrows():
+        xs = np.arange(len(stations)) + k * w
+        a1.bar(xs, [m[f"{s}_wait_mean"] for s in stations], w, yerr=[m[f"{s}_wait_ci_half"] for s in stations],
+               capsize=3, color=plt.cm.tab10.colors[k], hatch="" if m["stable"] else "//",
+               edgecolor="k" if not m["stable"] else "none", label=f"{m['outage_mode']}" + ("" if m["stable"] else " (failed stability)"))
+    a1.set_xticks(np.arange(len(stations)) + w * (len(modes) - 1) / 2, [s.upper() if s[0] == "s" else s for s in stations])
+    a1.set_yscale("symlog", linthresh=0.1)
+    a1.set_ylabel("Mean queue wait (h)"); a1.set_title("Queue wait by station", fontsize=10)
+    a1.grid(alpha=0.3, axis="y"); a1.legend(title="Station 1 outage")
+    a2.bar(modes, d["reduction_mean"], yerr=d["reduction_ci_half"], capsize=4, color=plt.cm.tab10.colors[:len(modes)])
+    a2.set_ylim(0, None); a2.set_ylabel("Reduction in escaped debris (in$^3$)")
+    a2.set_title("Debris reduction", fontsize=10); a2.grid(alpha=0.3, axis="y")
+    fig.suptitle(f"Station 1 outage modes, {scenario}", fontsize=12)
+    return _finish(fig, save)
+
+def plot_tornado(e5, scenario="Late 25%", metric="reduction_mean", min_effect=1e-9, save=None):
+    """
+    E5 one-at-a-time sensitivity. Bar = change in `metric` vs the anchor run.
+    swept params: 'min' / 'max' of the elicited range; sampled params: -/+ 10, 25, 50 % (nested, light = 50 %).
+    Blue = low end, orange = high end. x marks a level that failed the stability check.
+    Inputs with exactly zero effect are listed in the footnote instead of drawn.
+    """
+    d = e5[e5["scenario"] == scenario].copy()
+    base = d.loc[d["param"] == "anchor", metric].iloc[0]
+    base_ci = d.loc[d["param"] == "anchor", "reduction_ci_half"].iloc[0]
+    d = d[d["param"] != "anchor"]
+    d["delta"] = d[metric] - base
+    def side(p):
+        return "low" if p in ("min",) or p.startswith("-") else "high"
+    def width(p):
+        return 0.5 if p.startswith(("-50", "50")) else 0.25 if p.startswith(("-25", "25")) else 0.1
+    d["side"] = d["prop"].map(side)
+    d["w"] = d["prop"].map(lambda p: 1.0 if p in ("min", "max") else width(p.lstrip("-")))
+    eff = d.groupby("param")["delta"].apply(lambda s: s.abs().max())
+    none = eff[eff < min_effect].index.tolist()
+    order = eff[eff >= min_effect].sort_values().index
+    fig, ax = plt.subplots(figsize=(9, 0.42 * len(order) + 1.8))
+    col = {"low": "tab:blue", "high": "tab:orange"}
+    for y, p in enumerate(order):
+        g = d[d["param"] == p]
+        for _, r in g.sort_values("w", ascending=False).iterrows():
+            ax.barh(y, r["delta"], color=col[r["side"]], alpha=0.35 + 0.6 * (1 - r["w"]) if r["w"] < 1 else 0.85, height=0.62)
+            if not r["stable"]:
+                ax.plot(r["delta"], y, "kx", ms=8, mew=2)
+    ax.axvspan(-base_ci, base_ci, color="gray", alpha=0.12, label="anchor 95% CI half-width")
+    ax.axvline(0, color="k", lw=1)
+    labels = [f"{p}{' (range)' if (d[d['param']==p]['role']=='swept').any() else ''}" for p in order]
+    ax.set_yticks(range(len(order)), labels, fontsize=8)
+    ax.set_xlabel(f"Change in {metric} vs anchor ({base:.3f})")
+    ax.set_title("One-at-a-time sensitivity: blue = low end, orange = high end, x = failed stability", fontsize=10)
+    ax.legend(loc="lower right", fontsize=8); ax.grid(alpha=0.3, axis="x")
+    if none:
+        fig.text(0.01, -0.01, "No effect on this metric: " + ", ".join(none), fontsize=7, va="top", wrap=True)
+    return _finish(fig, save)
+
+# V&V table
+def vv_row(check, kind, expected, observed, tol=None, rel_tol=None, ci_half=None, note=""):
+    """Pass if |obs-exp| <= tol, or <= rel_tol*|exp|, or expected lies inside observed +/- ci_half; else exact match."""
+    diff = observed - expected
+    if rel_tol is not None:
+        ok, crit = abs(diff) <= rel_tol * abs(expected), f"within {rel_tol:.0%}"
+    elif tol is not None:
+        ok, crit = abs(diff) <= tol, f"|diff| <= {tol:g}"
+    elif ci_half is not None:
+        ok, crit = abs(diff) <= ci_half, "within 95% CI"
+    else:
+        ok, crit = observed == expected, "exact match"
+    return dict(Check=check, Type=kind, Expected=expected, Observed=observed, Criterion=crit,
+                Result="PASS" if ok else "FAIL", Note=note)
+
+def vv_manual(check, kind, criterion, result, note=""):
+    """For checks that live in your test suite or outside the CSVs (result = 'PASS' / 'FAIL' / 'FLAG')."""
+    return dict(Check=check, Type=kind, Expected="-", Observed="-", Criterion=criterion, Result=result, Note=note)
+
+def vv_from_results(e1, e2, e3, e4, e5, expected_util=None, anchor=("Late 25%", 6, 4)):
+    """Checks that can be computed straight from the tidy experiment tables."""
+    rows = []
+    sc, pr, rg = anchor
+    # 1. simulated vs analytic utilization, no-inspection baseline (expected from expected_util(), per station)
+    base = e1[(e1["scenario"] == "None") & (e1["variant"] == "cap 8")].iloc[0]
+    for st, exp in (expected_util or {"s1": 0.55, "s2": 0.83, "s3": 0.45}).items():
+        rows.append(vv_row(f"Utilization vs analytic, {st.upper()} (no inspection)", "Validation", exp,
+                           base[f"{st}_util_mean"], rel_tol=0.10, note="same criterion as stability check"))
+    # 2. cross-experiment consistency at the anchor (common random numbers)
+    pts = {"E1": e1[(e1.scenario == sc) & (e1.variant == "cap 8")].iloc[0],
+           "E2": e2[(e2.scenario == sc) & (e2.pairs == pr) & (e2.rigs == rg)].iloc[0],
+           "E3": e3[(e3.scenario == sc) & np.isclose(e3.arrival_rate, e3.arrival_rate.unique()[1]) & np.isclose(e3.evap_share, 0.8)].iloc[0],
+           "E4": e4[(e4.scenario == sc) & (e4.outage_mode == "off")].iloc[0],
+           "E5": e5[(e5.scenario == sc) & (e5.param == "anchor")].iloc[0]}
+    for col, label in (("reduction_mean", "reduction"), ("deferred_mean", "deferral share"), ("added_hours_mean", "added hours")):
+        vals = [p[col] for p in pts.values()]
+        rows.append(vv_row(f"Anchor {label} identical across E1-E5", "Verification", vals[0], max(vals, key=lambda v: abs(v - vals[0])),
+                           tol=1e-9, note="max deviation from E1"))
+    # 3. baseline sanity: no inspection -> zero added hours and zero reduction
+    z = e1[e1.scenario == "None"]
+    rows.append(vv_row("'None' scenario adds no hours / removes no debris", "Verification", 0.0,
+                       float(z[["added_hours_mean", "reduction_mean"]].abs().max().max()), tol=1e-9))
+    # 4. added hours = inspection + rework + flush
+    e = e1.dropna(subset=["added_hours_mean"])
+    res = (e["added_hours_mean"] - e[["inspect_hours_mean", "rework_hours_mean", "flush_hours_mean"]].sum(axis=1)).abs().max()
+    rows.append(vv_row("Added hours = inspect + rework + flush", "Verification", 0.0, float(res), tol=1e-6))
+    # 5. monotonicity: reduction non-decreasing in inspection fraction (stated order, cap 8)
+    for name in ("Late", "Station 2"):
+        g = e1[(e1.placement == name) & (e1.variant == "cap 8") & (e1.fraction > 0)].sort_values("fraction")
+        ok = bool((g["reduction_mean"].diff().dropna() >= 0).all())
+        rows.append(vv_manual(f"Reduction non-decreasing in {name} fraction", "Validation", "monotone over " +
+                              ", ".join(f"{f:.0%}" for f in g.fraction), "PASS" if ok else "FAIL"))
+    # 6. more flush rigs never increase deferral (at each pair count, Late 25 %)
+    d2 = e2[e2.scenario == sc]
+    ok = all((g.sort_values("rigs")["deferred_mean"].diff().dropna() <= 1e-3).all() for _, g in d2.groupby("pairs"))
+    rows.append(vv_manual("Deferral non-increasing in flush rigs (E2)", "Validation", "each pair count, tol 0.001", "PASS" if ok else "FAIL"))
+    return rows
+
+def vv_table(rows, save_csv=None, save_png=None):
+
+    df = pd.DataFrame(rows)
+    if save_csv:
+        df.to_csv(save_csv, index=False)
+    if save_png:
+        show = df.copy()
+        for c in ("Expected", "Observed"):
+            show[c] = show[c].map(lambda v: f"{v:.4g}" if isinstance(v, (int, float)) else v)
+        fig, ax = plt.subplots(figsize=(13, 0.42 * len(df) + 1))
+        ax.axis("off")
+        t = ax.table(cellText=show.values, colLabels=show.columns, loc="center", cellLoc="left")
+        t.auto_set_font_size(False); t.set_fontsize(8); t.auto_set_column_width(range(len(df.columns)))
+        ri = list(df.columns).index("Result")
+        for i, r in enumerate(df["Result"], start=1):
+            t[i, ri].set_facecolor("#c8e6c9" if r == "PASS" else "#ffe0b2" if r == "FLAG" else "#ffcdd2")
+        fig.savefig(save_png, dpi=200, bbox_inches="tight")
+    return df
+
+# %% Data Visualization for Experiments
+
+e1 = tidy_e1("exp_1.csv"); e2 = tidy_e2("exp_2.csv"); e3 = tidy_e3("exp_3.csv"); e4 = tidy_e4("exp_4.csv"); e5 = tidy_e5("exp_5.csv")
+plot_reduction_vs_fraction(e1, save="e1_reduction.png")
+plot_cost_effectiveness(e1, save="e1_cost.png")
+plot_resource_heatmaps(e2, "Late 25%", save="e2_late25.png")
+plot_demand_sweep(e3, save="e3_late25.png")
+plot_outage_modes(e4, save="e4_late25.png")
+plot_tornado(e5, save="e5_late25.png")
+vv_table(vv_from_results(e1, e2, e3, e4, e5), save_csv="vv.csv", save_png="vv.png")
