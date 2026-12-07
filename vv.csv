@@ -1,10 +1,10 @@
 Check,Type,Expected,Observed,Criterion,Result,Note
-"Utilization vs analytic, S1 (no inspection)",Validation,0.55,0.5405056274277624,within 10%,PASS,same criterion as stability check
-"Utilization vs analytic, S2 (no inspection)",Validation,0.83,0.807109209971092,within 10%,PASS,same criterion as stability check
-"Utilization vs analytic, S3 (no inspection)",Validation,0.45,0.4319017312219924,within 10%,PASS,same criterion as stability check
-Anchor reduction identical across E1-E5,Verification,0.0863328348392865,0.086332835,|diff| <= 1e-09,PASS,max deviation from E1
-Anchor deferral share identical across E1-E5,Verification,0.1664066400172097,0.16640664,|diff| <= 1e-09,PASS,max deviation from E1
-Anchor added hours identical across E1-E5,Verification,2.09241441779326,2.092414418,|diff| <= 1e-09,PASS,max deviation from E1
+"Utilization vs analytic, S1 (no inspection)",Validation,0.55,0.5405056274277624,within 5%,PASS,
+"Utilization vs analytic, S2 (no inspection)",Validation,0.83,0.807109209971092,within 5%,PASS,
+"Utilization vs analytic, S3 (no inspection)",Validation,0.45,0.4319017312219924,within 5%,PASS,
+Anchor reduction identical across E1-E5,Verification,0.0863328348392865,0.0863328348392865,|diff| <= 1e-09,PASS,max deviation from E1
+Anchor deferral share identical across E1-E5,Verification,0.1664066400172097,0.1664066400172097,|diff| <= 1e-09,PASS,max deviation from E1
+Anchor added hours identical across E1-E5,Verification,2.09241441779326,2.09241441779326,|diff| <= 1e-09,PASS,max deviation from E1
 'None' scenario adds no hours / removes no debris,Verification,0.0,0.0,|diff| <= 1e-09,PASS,
 Added hours = inspect + rework + flush,Verification,0.0,4.440892098500626e-16,|diff| <= 1e-06,PASS,
 Reduction non-decreasing in Late fraction,Validation,-,-,"monotone over 10%, 25%, 50%, 100%",PASS,

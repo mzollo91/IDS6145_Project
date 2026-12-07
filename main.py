@@ -2035,7 +2035,7 @@ def process_data(across_replication_results, resource_capacities, export_csv=Fal
     # .sem() is Standard Error of the Mean. .mul() multiplies the result by a scalar, series, or DataFrame
     half = g.sem().mul(stats.t.ppf((1 - ALPHA / 2), g.size() - 1), axis=0)
     log_summary = pd.concat([g.mean().add_suffix("_mean"), half.add_suffix("_ci_half")], axis=1)
-    log_summary["stable"] = (log_summary["queue_wait_mean"] < 10) & (log_summary["util_percent_diff_mean"] < 10)
+    log_summary["stable"] = (log_summary["queue_wait_mean"] < 10) & (log_summary["utilization_mean"] < 0.95)
 
     ################################### OUTCOMES RESULTS ###################################
 
@@ -2630,8 +2630,8 @@ def plot_reduction_vs_fraction(e1, lines=None, y="reduction_mean", yerr="reducti
     return _finish(fig, save)
 
 def plot_cost_effectiveness(e1, x="added_hours_mean", y="reduction_mean", yerr="reduction_ci_half",
-                            zoom_x=3.0, save=None):
-    d = e1[e1["scenario"] != "None"].copy()
+                            zoom_x=1.0, save=None):
+    d = e1[(e1["scenario"] != "None") & (e1["variant"] == "cap 8")].copy()
     warn_missing(d, y, "E1 cost-effectiveness")
     d = d[d[y].notna()]
     colors = dict(zip(sorted(d["placement"].unique()), plt.cm.tab10.colors))
@@ -2825,7 +2825,7 @@ def vv_from_results(e1, e2, e3, e4, e5, expected_util=None, anchor=("Late 25%", 
     base = e1[(e1["scenario"] == "None") & (e1["variant"] == "cap 8")].iloc[0]
     for st, exp in (expected_util or {"s1": 0.55, "s2": 0.83, "s3": 0.45}).items():
         rows.append(vv_row(f"Utilization vs analytic, {st.upper()} (no inspection)", "Validation", exp,
-                           base[f"{st}_util_mean"], rel_tol=0.10, note="same criterion as stability check"))
+                           base[f"{st}_util_mean"], rel_tol=0.05))
     # 2. cross-experiment consistency at the anchor (common random numbers)
     pts = {"E1": e1[(e1.scenario == sc) & (e1.variant == "cap 8")].iloc[0],
            "E2": e2[(e2.scenario == sc) & (e2.pairs == pr) & (e2.rigs == rg)].iloc[0],
